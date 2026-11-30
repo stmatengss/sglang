@@ -179,8 +179,18 @@ class SchedulerWeightUpdaterManager:
     def record_weight_version_after_update(self, weight_version: Optional[str]) -> None:
         self.scheduler.record_weight_version_change(new_version=weight_version)
 
+    def _resident_prefix_error(self) -> Optional[str]:
+        from sglang.srt.mem_cache.hicache_warm_start import ResidentPrefixes
+
+        cache = getattr(self.scheduler, "tree_cache", None)
+        if isinstance(getattr(cache, "resident_prefixes", None), ResidentPrefixes):
+            return "Restart with a warm-start catalog for the new weights before serving them."
+        return None
+
     def update_weights_from_disk(self, recv_req: UpdateWeightFromDiskReqInput):
         """In-place update of the weights from disk."""
+        if error := self._resident_prefix_error():
+            return UpdateWeightFromDiskReqOutput(success=False, message=error)
         with self._observe_weight_load("disk"):
             self.scheduler.wait_for_launched_forward()
             success, message = True, "Succeeded to update model weights."
@@ -328,6 +338,8 @@ class SchedulerWeightUpdaterManager:
 
     def update_weights_from_ipc(self, recv_req: UpdateWeightsFromIPCReqInput):
         """Update the online model parameter from IPC for checkpoint-engine integration."""
+        if error := self._resident_prefix_error():
+            return UpdateWeightsFromIPCReqOutput(success=False, message=error)
         with self._observe_weight_load("ipc"):
             self.scheduler.wait_for_launched_forward()
             success, message = True, "Succeeded to update model weights."
@@ -373,6 +385,8 @@ class SchedulerWeightUpdaterManager:
 
     def begin_weight_update(self, recv_req: BeginWeightUpdateReqInput):
         """Open the session: restore in-place-packed weights on the selected runners."""
+        if error := self._resident_prefix_error():
+            return BeginWeightUpdateReqOutput(success=False, message=error)
         if self._session is not None:
             return BeginWeightUpdateReqOutput(
                 success=False,
@@ -530,6 +544,14 @@ class SchedulerWeightUpdaterManager:
         # Only tags not yet released; each is recorded once its own release succeeds.
         tags = set(tags) - self.offload_tags
 
+        if (
+            tags.intersection((GPU_MEMORY_TYPE_KV_CACHE, GPU_MEMORY_TYPE_WEIGHTS))
+            and self._resident_prefix_error()
+        ):
+            return ReleaseMemoryOccupationReqOutput(
+                success=False,
+                message="Restart without resident HiCache prefixes to release KV or weights.",
+            )
         if GPU_MEMORY_TYPE_KV_CACHE in tags:
             if scheduler is not None:
                 # Held requests keep no KV and wait out the release.

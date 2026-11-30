@@ -6,3 +6,81 @@ metatags:
 - [Hicache Best Practices](./hicache_best_practices)
 - [Hicache Design](./hicache_design)
 - [Hicache Storage Runtime Attach Detach](./hicache_storage_runtime_attach_detach)
+
+## Warm-start system and tool prefixes from L3
+
+You can snapshot full pages of known prefixes from an existing HiCache L3 store and load them into GPU memory before a new worker becomes ready. This applies to Linux CUDA full-attention MHA and MLA workers in standalone or disaggregated prefill mode. The storage backends are Mooncake and the HiCache file backend, including a shared filesystem mount. Use the default radix cache, PP=1, CP=1 and the same inference configuration across restarts. Hybrid, speculative, LoRA and block-scaled KV configurations require additional state and are currently unsupported.
+
+### Prepare the catalog and seed L3
+
+Give the served model a name specific to its weights and cache layout. Use a new name when either changes. Keep your serving tokenizer and chat template fixed when deriving a catalog from system and tool messages. Each entry contains the exact token IDs at the beginning of a request and ends on a page boundary. Shared pages count once toward the GPU reservation.
+
+The following single-GPU example uses synthetic tokens with `Qwen/Qwen2.5-1.5B-Instruct`. Set `MODEL_PATH` to your local copy or Hugging Face model ID. Store the catalog privately when it contains real prompts.
+
+```bash
+export MODEL_PATH=Qwen/Qwen2.5-1.5B-Instruct
+export SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR="$PWD/kv-store"
+export CATALOG="$PWD/prefixes.json"
+python - <<'PY'
+import json, os
+from pathlib import Path
+Path(os.environ["CATALOG"]).write_text(json.dumps({
+    "version": 1, "model_id": "prefix-demo-v1", "page_size": 16,
+    "prefixes": [list(range(100, 164))],
+}))
+PY
+
+# Run the launches below in the same Bash shell.
+common=(--model-path "$MODEL_PATH" --served-model-name prefix-demo-v1
+        --tp-size 1 --enable-hierarchical-cache --hicache-storage-backend file
+        --hicache-write-policy write_through --page-size 16 --enable-cache-report
+        --max-total-tokens 4096)
+sglang serve "${common[@]}"
+```
+
+Send a request with the catalog prefix and one extra token. Wait for the asynchronous L3 writes before stopping the seed worker. For the file example, the following command checks for every source page. It uses the same hash function as the running worker.
+
+```bash
+python - <<'PY'
+import time, requests
+from pathlib import Path
+from sglang.srt.mem_cache.utils import get_storage_hash_str
+
+ids = list(range(100, 164))
+r = requests.post("http://127.0.0.1:30000/generate", json={
+    "input_ids": ids + [101],
+    "sampling_params": {"temperature": 0, "max_new_tokens": 1},
+}, timeout=60)
+r.raise_for_status()
+keys = get_storage_hash_str(ids, page_size=16)
+root = Path("kv-store")
+deadline = time.monotonic() + 60
+while not all(any(root.glob(f"{key}_*.bin")) for key in keys):
+    if time.monotonic() >= deadline:
+        raise SystemExit("Timed out waiting for L3 write-through")
+    time.sleep(0.2)
+PY
+```
+
+### Snapshot and restart
+
+Stop the seed worker, keep the L3 backend running, then start a worker with the same configuration in snapshot mode.
+
+```bash
+sglang serve "${common[@]}" --hicache-warm-start-catalog "$CATALOG" \
+    --hicache-warm-start-mode snapshot
+```
+
+Check `GET /server_info` for `internal_states[].hicache_warm_start.state == "snapshot_complete"`. Snapshot mode copies the catalog's ordinary L3 pages into a separate object namespace and reserves zero HBM tokens. Repeating it can fill missing objects after an interrupted write. The worker reads the complete snapshot back and checks it against the source before reporting success. Ordinary writes continue to use their original keys. The snapshot needs space for a second copy of the selected pages in L3.
+
+Stop the snapshot worker and start the serving worker.
+
+```bash
+sglang serve "${common[@]}" --hicache-warm-start-catalog "$CATALOG"
+```
+
+Restore mode reads the snapshot in bounded batches through host staging. It publishes the prefix tree after every TP shard finishes. Missing pages, short reads and catalog mismatches fail startup. In `/server_info`, check `state == "ready"`, the catalog SHA-256, `reserved_tokens`, `payload_bytes` and load time in `seconds` per rank. In this example, `reserved_tokens` is 64 and `memory_usage.token_capacity` is 4096. Repeat the request before other traffic and check `meta_info.cached_tokens_details.device == 64` and `storage == 0`.
+
+With a fixed `--max-total-tokens`, the catalog requires additional HBM. Startup fails if the ordinary quota and reservation cannot both fit. Automatic sizing reserves the catalog first. A local `/flush_cache` reindexes the resident pages. Restart to replace pinned weights or release their memory. To serve without the reservation, omit both warm-start options at the next launch.
+
+For Mooncake, use your existing `--hicache-storage-backend mooncake` configuration in all three launches and keep the master and storage segments alive independently of the workers. Snapshot creation requires a Mooncake build exposing `ReplicateConfig.with_hard_pin`. It applies the flag to every new physical object of a selected page, including separate K and V objects. Snapshot mode validates the source directly and fails if write-through has not completed. Hard pins survive worker restarts and ordinary eviction. Account for their space until you explicitly retire the snapshot objects after all readers stop. File storage follows its configured retention policy.

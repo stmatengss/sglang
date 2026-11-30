@@ -1073,6 +1073,19 @@ class HybridCacheController(BaseHiCacheController):
                 entry.host_pool.free(transfer.host_indices)
             transfer.host_indices = None
 
+    def load_static_pages(
+        self, host_indices: torch.Tensor, device_indices: torch.Tensor
+    ) -> None:
+        """Copy a startup batch into caller-owned slots and retire its staging before reuse."""
+        indices = self._move_op_indices(
+            CacheOperation(host_indices, device_indices, node_id=-1)
+        )
+        completion = self.l2_transfer_engine.submit_host_to_device(
+            self._l2_load_transfers(*indices),
+            transfer_layer_id_max=self.transfer_layer_id_max,
+        )
+        completion.finish_event.synchronize()
+
     def _move_op_indices(
         self, op: CacheOperation
     ) -> tuple[torch.Tensor, torch.Tensor, Optional[list[PoolTransfer]]]:

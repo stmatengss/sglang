@@ -7,7 +7,7 @@ import time
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
-from functools import cached_property
+from functools import cached_property, partial
 from typing import Any, List, Mapping, Optional, Tuple
 
 import requests
@@ -1757,11 +1757,19 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             for group in result_groups
         ]
 
+    def read_warm_start_pages(self, keys, host_indices):
+        return self.batch_get_v1(keys, host_indices, require_exact_size=True)
+
+    def write_warm_start_pages(self, keys, host_indices):
+        return self.batch_set_v1(keys, host_indices, hard_pin=True)
+
     def batch_get_v1(
         self,
         keys: List[str],
         host_indices: torch.Tensor,
         extra_info: Optional[HiCacheStorageExtraInfo] = None,
+        *,
+        require_exact_size: bool = False,
     ) -> List[bool]:
         if self.mem_pool_host.kv_buffer is None:
             # DeepSeek V4's KV anchor is logical only; v2 side pools carry data.
@@ -1785,12 +1793,18 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 self._transfer_gb(buffer_sizes) / (end_time - start_time)
             )
 
-        if self.unified_suffixes is not None:
+        if require_exact_size or self.unified_suffixes is not None:
             # Mooncake reads a shorter object into a larger buffer and reports
             # success; the rest of that chunk's span would keep stale bytes.
+            if len(get_results) != len(buffer_sizes):
+                return [False] * len(keys)
+            expected = [
+                sum(size) if isinstance(size, Sequence) else size
+                for size in buffer_sizes
+            ]
             get_results = [
                 result if result == size else -1
-                for result, size in zip(get_results, buffer_sizes)
+                for result, size in zip(get_results, expected)
             ]
         return self._batch_postprocess(get_results, is_set_operate=False)
 
@@ -1799,7 +1813,16 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         keys: List[str],
         host_indices: torch.Tensor,
         extra_info: Optional[HiCacheStorageExtraInfo] = None,
+        *,
+        hard_pin: bool = False,
     ) -> List[bool]:
+        put = self._put_batch_zero_copy_impl
+        if hard_pin:
+            if not self._replicate_config_supports("with_hard_pin"):
+                raise RuntimeError(
+                    "HiCache snapshots require Mooncake ReplicateConfig.with_hard_pin"
+                )
+            put = partial(put, hard_pin=True)
         if self.mem_pool_host.kv_buffer is None:
             # DeepSeek V4's KV anchor is logical only; v2 side pools carry data.
             return [True] * len(keys)
@@ -1840,7 +1863,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             # Only set non-existing keys to storage
             if len(set_keys) > 0:
                 start_time = time.perf_counter()
-                put_results = self._put_batch_zero_copy_impl(
+                put_results = put(
                     set_keys,
                     set_buffer_ptrs,
                     set_buffer_sizes,
@@ -2037,6 +2060,8 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         buffer_sizes: List[Any],
         group_ids: Optional[List[str]] = None,
         session_ids: Optional[List[str]] = None,
+        *,
+        hard_pin: bool = False,
     ) -> List[int]:
         config = None
         if self._can_use_group_semantics() and group_ids is not None:
@@ -2047,6 +2072,9 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 )
             config = self._replicate_config_cls()
             config.group_ids = group_ids
+        if hard_pin:
+            config = config or self._replicate_config_cls()
+            config.with_hard_pin = True
         if session_ids is not None:
             config = config or self._replicate_config_cls()
             config.session_ids = session_ids

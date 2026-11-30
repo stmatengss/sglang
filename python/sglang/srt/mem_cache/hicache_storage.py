@@ -485,6 +485,18 @@ class HiCacheStorage(ABC):
         """
         raise NotImplementedError()
 
+    def read_warm_start_pages(
+        self, keys: List[str], host_indices: torch.Tensor
+    ) -> List[bool]:
+        """Read complete anchor pages into staging, checking physical object sizes."""
+        raise NotImplementedError("This backend does not support HiCache warm start")
+
+    def write_warm_start_pages(
+        self, keys: List[str], host_indices: torch.Tensor
+    ) -> List[bool]:
+        """Publish separately named snapshot pages with the backend's retention policy."""
+        raise NotImplementedError("This backend does not support HiCache snapshots")
+
     def batch_get_v1(
         self,
         keys: List[str],
@@ -1357,6 +1369,14 @@ class HiCacheFile(HiCacheStorage):
                 for i, key in enumerate(keys)
             ]
         return results
+
+    def read_warm_start_pages(self, keys, host_indices):
+        transfer = PoolTransfer(name=PoolName.KV, keys=keys, host_indices=host_indices)
+        return self.batch_get_v2([transfer])[PoolName.KV]
+
+    def write_warm_start_pages(self, keys, host_indices):
+        transfer = PoolTransfer(name=PoolName.KV, keys=keys, host_indices=host_indices)
+        return self.batch_set_v2([transfer])[PoolName.KV]
 
     def batch_get_v2(
         self,

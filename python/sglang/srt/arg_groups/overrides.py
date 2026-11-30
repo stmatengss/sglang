@@ -2170,7 +2170,10 @@ def post_capture_kv_sizing_planned(server_args: Any) -> bool:
     # Logical-page sharding always runs prefill eagerly. This predicate runs
     # before the sharding hook disables prefill capture, so gate on the feature
     # itself to retain eager activation headroom in the memory heuristic.
-    if cfg.enable_kv_cache_sharding:
+    if cfg.enable_kv_cache_sharding or (
+        cfg.hicache_warm_start_catalog and cfg.hicache_warm_start_mode == "restore"
+    ):
+        # Resident prefix addresses follow the ordinary pool and must stay fixed.
         return False
 
     mla_enabled = use_mla_backend(server_args)

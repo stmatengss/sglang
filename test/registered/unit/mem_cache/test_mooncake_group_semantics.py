@@ -451,6 +451,33 @@ class TestMooncakeGroupSemantics(CustomTestCase):
         self.assertTrue(all(group == groups[0] for group in groups))
         self.assertEqual(len(set(groups[0])), 2)
 
+    def test_snapshot_pins_every_physical_object_and_checks_short_reads(self):
+        class SnapshotConfig(ReplicateConfigWithGroupIds):
+            with_hard_pin = False
+
+        store, fake = _make_store(replicate_config_cls=SnapshotConfig)
+        store.register_mem_pool_host(FakeHostKVCache(2))
+        indices = torch.arange(1)
+        self.assertEqual(store.batch_set_v1(["ordinary"], indices), [True])
+        self.assertFalse(fake.batch_put_calls[-1]["args"][0].with_hard_pin)
+        self.assertEqual(
+            store.batch_set_v1(["snapshot"], indices, hard_pin=True), [True]
+        )
+        put = fake.batch_put_calls[-1]
+        self.assertEqual(len(put["keys"]), 2)
+        self.assertTrue(put["args"][0].with_hard_pin)
+        self.assertEqual(len(put["args"][0].group_ids), 2)
+        for sizes, wanted in (([8, 8], True), ([8, 7], False), ([8], False)):
+            with patch.object(store, "_get_batch_zero_copy_impl", return_value=sizes):
+                self.assertEqual(
+                    store.batch_get_v1(["snapshot"], indices, require_exact_size=True),
+                    [wanted],
+                )
+        store, _ = _make_store()
+        store.register_mem_pool_host(FakeHostKVCache(2))
+        with self.assertRaisesRegex(RuntimeError, "with_hard_pin"):
+            store.batch_set_v1(["snapshot"], indices, hard_pin=True)
+
     def test_existing_filter_keeps_group_ids_aligned_with_missing_keys(self):
         store, fake_store = _make_store()
         store.register_mem_pool_host(FakeHostKVCache(objects_per_page=2))

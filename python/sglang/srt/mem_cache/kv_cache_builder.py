@@ -541,6 +541,17 @@ def build_kv_cache(
             )
         tree_cache.validate_retraction_host_capacity()
 
+    if get_memory().hicache_warm_start_catalog:
+        from sglang.srt.mem_cache.hicache_warm_start import initialize_warm_start
+
+        if not isinstance(tree_cache, UnifiedRadixCache):
+            raise ValueError("HiCache warm start requires UnifiedRadixCache")
+        initialize_warm_start(
+            tree_cache,
+            tp_worker.model_runner.kv_cache_configurator.warm_start_catalog,
+            get_memory().hicache_warm_start_mode,
+        )
+
     embedding_cache_size = envs.SGLANG_VLM_CACHE_SIZE_MB.get()
     init_mm_embedding_cache(embedding_cache_size * 1024 * 1024)
 

@@ -30,6 +30,38 @@ def handle_hicache(server_args: Any):
         parse_linker_load_options,
     )
 
+    if cfg.hicache_warm_start_catalog:
+        if not cfg.enable_hierarchical_cache or cfg.hicache_storage_backend not in (
+            "file",
+            "mooncake",
+        ):
+            raise ValueError(
+                "HiCache warm start requires --enable-hierarchical-cache with file or mooncake storage"
+            )
+        if (
+            cfg.disable_radix_cache
+            or cfg.radix_cache_backend is not None
+            or cfg.enable_unified_memory
+            or cfg.enable_kv_cache_sharding
+            or cfg.enable_lora
+            or cfg.prefill_only_disable_kv_cache
+            or cfg.speculative_algorithm is not None
+            or cfg.disaggregation_mode == "decode"
+            or cfg.pp_size != 1
+            or cfg.dcp_size != 1
+            or cfg.attn_cp_size != 1
+            or cfg.cuda_graph_persistence is not None
+        ):
+            raise ValueError(
+                "HiCache warm start requires an unsharded full-attention KV pool, "
+                "the default radix cache and immutable base weights; PP, CP, speculative "
+                "decoding, graph persistence and PD decode are unsupported"
+            )
+    elif cfg.hicache_warm_start_mode != "restore":
+        raise ValueError(
+            "--hicache-warm-start-mode requires --hicache-warm-start-catalog"
+        )
+
     config = cfg.unified_cache_external_linker_config
     _, _, backend_config = parse_linker_load_options(config)
     if cfg.unified_cache_external_linker_backend == "dynamic" and (

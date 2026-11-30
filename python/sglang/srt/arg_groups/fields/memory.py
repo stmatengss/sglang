@@ -186,6 +186,17 @@ class Memory(msgspec.Struct):
             ],
         ),
     ] = None
+    hicache_warm_start_catalog: A[
+        Optional[str],
+        "Path to a versioned token-prefix catalog to snapshot or restore before readiness.",
+    ] = None
+    hicache_warm_start_mode: A[
+        str,
+        Arg(
+            help="Snapshot catalog pages from the existing L3 cache or restore them into reserved device pages.",
+            choices=["snapshot", "restore"],
+        ),
+    ] = "restore"
     hicache_storage_prefetch_policy: A[
         str,
         Arg(

@@ -142,6 +142,7 @@ from sglang.srt.utils.device import get_device_module
 from sglang.srt.utils.poll_timer import PollTimer
 
 if TYPE_CHECKING:
+    from sglang.srt.mem_cache.hicache_warm_start import ResidentPrefixes
     from sglang.srt.managers.kv_hints import KvHintsEnvelope
     from sglang.srt.managers.cache_controller import HiCacheAck
     from sglang.srt.managers.schedule_batch import Req, ReqKvInfo
@@ -225,6 +226,8 @@ class _OngoingPrefetch(NamedTuple):
 class UnifiedRadixCache(BasePrefixCache):
     # Unlimited-OCR v2 split-document KV reuse; None for every other model.
     uocr_doc_reuse: Optional[DocReuse] = None
+    resident_prefixes: ResidentPrefixes | None = None
+    warm_start_info: dict | None = None
     # Whether eviction walks every component in one joint LRU order; set from the
     # eviction policy at construction (a cache built piecemeal walks per component).
     evicts_by_joint_lru: bool = False
@@ -505,6 +508,8 @@ class UnifiedRadixCache(BasePrefixCache):
         if self.linker is not None:
             self.linker.reset()
         self._reset_full()
+        if self.resident_prefixes is not None:
+            self.resident_prefixes.publish(self)
 
     def _reset_full(self) -> None:
         """Full reset: destroy entire tree and all state."""
@@ -5057,8 +5062,14 @@ class UnifiedRadixCache(BasePrefixCache):
         return self.tree_core.full_evictable_size()
 
     def full_protected_size(self) -> int:
-        return self.tree_core.full_protected_size() + (
-            self.linker.prefetch_size(PoolName.KV) if self.linker is not None else 0
+        # Resident pages are outside the capacity reported by the ordinary allocator.
+        resident = (
+            self.resident_prefixes.catalog.num_tokens if self.resident_prefixes else 0
+        )
+        return (
+            self.tree_core.full_protected_size()
+            - resident
+            + (self.linker.prefetch_size(PoolName.KV) if self.linker is not None else 0)
         )
 
     def window_evictable_size(self, sub_pool: str) -> int:

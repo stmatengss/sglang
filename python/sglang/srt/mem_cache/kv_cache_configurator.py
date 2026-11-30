@@ -120,6 +120,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_platform,
     get_schedule,
+    get_serving,
     get_spec,
     mamba_cache_chunk_size,
     max_speculative_num_draft_tokens,
@@ -284,6 +285,7 @@ def _pp_local_per_request_bytes(
 
 if TYPE_CHECKING:
     from sglang.srt.distributed.parallel_state import GroupCoordinator
+    from sglang.srt.mem_cache.hicache_warm_start import WarmStartCatalog
     from sglang.srt.mem_cache.kv.state_storage import StateStorage
     from sglang.srt.mem_cache.kv.storage import KVStorage
     from sglang.srt.model_executor.model_runner_components.layer_setup import (
@@ -453,6 +455,8 @@ class KVCacheConfigurator:
     draft_owns_its_depth: bool = field(init=False)
     draft_swa_full_capacity: bool = field(init=False)
     modelslim_cache_layout: Optional[Any] = field(init=False, default=None)
+    warm_start_catalog: WarmStartCatalog | None = field(init=False, default=None)
+    reserved_prefix_tokens: int = field(init=False, default=0)
     _unified_plan: Any = field(init=False, default=None)
     _unified_sized: Any = field(init=False, default=None)
 
@@ -588,6 +592,31 @@ class KVCacheConfigurator:
 
     def configure(self, *, pre_model_load_memory: int) -> KVCacheConfigResult:
         """Apply a resolved MemoryPoolConfig and initialize pools."""
+        if catalog_path := get_memory().hicache_warm_start_catalog:
+            from sglang.srt.mem_cache.hicache_warm_start import WarmStartCatalog
+
+            if (
+                self.is_hybrid_swa
+                or self.mambaish_config is not None
+                or is_deepseek_dsa(self.model_config.hf_config)
+                or uses_compressed_kv_attention(self.model_config.hf_config)
+                or is_float4_e2m1fn_x2(self.kv_cache_dtype)
+                or self.kv_cache_dtype_str == "mxfp8"
+                or self.device != "cuda"
+            ):
+                raise ValueError(
+                    "HiCache warm start requires CUDA full-attention MHA/MLA KV "
+                    "without auxiliary state or block scales"
+                )
+            self.warm_start_catalog = WarmStartCatalog.read(
+                catalog_path,
+                model_id=get_serving().served_model_name,
+                page_size=self.page_size,
+                vocab_size=self.model_config.vocab_size,
+                context_len=self.model_config.context_len,
+            )
+            if get_memory().hicache_warm_start_mode == "restore":
+                self.reserved_prefix_tokens = self.warm_start_catalog.num_tokens
         if current_platform.is_cpu() and self.kv_cache_dtype == torch.float8_e4m3fn:
             if self.use_mla_backend:
                 raise ValueError("CPU FP8 KV cache is only supported for MHA.")
@@ -952,8 +981,16 @@ class KVCacheConfigurator:
             is_dsa_model, is_compressed_kv_model, current_platform
         )
 
+        # The physical tail never enters the ordinary allocator's free list.
+        physical_sizes = sizes
+        if self.reserved_prefix_tokens:
+            physical_sizes = msgspec.structs.replace(
+                sizes,
+                max_total_num_tokens=sizes.max_total_num_tokens
+                + self.reserved_prefix_tokens,
+            )
         token_to_kv_pool = self._build_token_to_kv_pool(
-            sizes=sizes,
+            sizes=physical_sizes,
             is_dsa_model=is_dsa_model,
             is_compressed_kv_model=is_compressed_kv_model,
             req_to_token_pool=req_to_token_pool,
@@ -3627,7 +3664,12 @@ class KVCacheConfigurator:
             # buffer as the KV/state dtype, so the total must be a dtype-size
             # multiple and a profiled budget is not. Flooring never overcommits.
             config.unified_total_bytes = budget_bytes - (budget_bytes % 4096)
-        max_tokens = self._apply_token_constraints(config.max_total_num_tokens)
+        ordinary_tokens = config.max_total_num_tokens
+        if self.reserved_prefix_tokens:
+            ordinary_tokens = self.warm_start_catalog.ordinary_capacity(
+                ordinary_tokens, get_schedule().max_total_tokens
+            )
+        max_tokens = self._apply_token_constraints(ordinary_tokens)
         if cap_tokens is not None:
             max_tokens = min(max_tokens, cap_tokens)
         # calculate_pool_sizes_from_max_tokens takes a token count, not a byte

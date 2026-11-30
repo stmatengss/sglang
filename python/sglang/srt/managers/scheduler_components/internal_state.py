@@ -77,6 +77,11 @@ class SchedulerInternalStateController:
     def _add_memory_usage(self, state: Dict[str, Any]) -> None:
         scheduler = self.scheduler
         draft_worker = scheduler.draft_worker
+        warm_start = getattr(
+            getattr(scheduler, "tree_cache", None), "warm_start_info", None
+        )
+        if isinstance(warm_start, dict):
+            state["hicache_warm_start"] = warm_start
         state["memory_usage"] = build_memory_usage(
             weight_gb=scheduler.tp_worker.model_runner.weight_load_mem_usage,
             kv_cache_gb=scheduler.token_to_kv_pool_allocator.get_kvcache().mem_usage,
